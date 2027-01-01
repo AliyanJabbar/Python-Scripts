@@ -1,10 +1,5 @@
-import utils.net
-import utils.clients
-import utils.http_session
-import utils.transport
-import utils.session
 from pathlib import Path
-from PIL import Image # install pillow library
+from PIL import Image, ImageCms # install pillow library
 from io import BytesIO
 from datetime import datetime
 import csv
@@ -14,7 +9,10 @@ import sys
 # SETTINGS
 # ============================================================
 
-EXTENSIONS = {".jpg", ".jpeg", ".png"}
+EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+LOSSLESS_EXTENSIONS = {".png", ".tif", ".tiff"}
+SRGB_PROFILE = ImageCms.createProfile("sRGB")
+SRGB_ICC_BYTES = ImageCms.ImageCmsProfile(SRGB_PROFILE).tobytes()
 
 # Highest quality first.
 # A lower quality is selected only when needed to produce
@@ -66,23 +64,9 @@ def choose_source_folder():
 
 
 def create_output_folder(source):
-    # Never delete an older output folder or its files.
-    base = source / "optimized_webp"
-
-    if not base.exists():
-        base.mkdir()
-        return base
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    candidate = source / f"optimized_webp_{timestamp}"
-    counter = 2
-
-    while candidate.exists():
-        candidate = source / f"optimized_webp_{timestamp}_{counter}"
-        counter += 1
-
-    candidate.mkdir()
-    return candidate
+    output = source / "optimized"
+    output.mkdir(exist_ok=True)
+    return output
 
 
 # ============================================================
@@ -90,20 +74,20 @@ def create_output_folder(source):
 # ============================================================
 
 def optimize_image(path, destination):
-    is_png = path.suffix.lower() == ".png"
+    is_lossless = path.suffix.lower() in LOSSLESS_EXTENSIONS
     original_size = path.stat().st_size
 
     with Image.open(path) as original:
         original.load()
 
-        # WebP cannot retain arbitrary high-bit-depth PNG data.
+        # WebP cannot retain arbitrary high-bit-depth PNG/TIFF data.
         # Reject these modes rather than silently reducing precision.
-        if is_png and (
+        if is_lossless and (
             original.mode in {"I", "F"}
             or original.mode.startswith("I;16")
         ):
             raise ValueError(
-                f"Unsupported high-bit-depth PNG mode: {original.mode}"
+                f"Unsupported high-bit-depth image mode: {original.mode}"
             )
 
         has_alpha = (
@@ -112,17 +96,36 @@ def optimize_image(path, destination):
         )
 
         target_mode = "RGBA" if has_alpha else "RGB"
-        converted = original.convert(target_mode)
-
         metadata = {}
+        icc_bytes = original.info.get("icc_profile")
 
-        if original.info.get("icc_profile"):
-            metadata["icc_profile"] = original.info["icc_profile"]
+        if icc_bytes:
+            try:
+                src_profile = ImageCms.ImageCmsProfile(BytesIO(icc_bytes))
+                src_img = (
+                    original
+                    if original.mode in {"RGB", "RGBA", "CMYK", "L"}
+                    else original.convert(target_mode)
+                )
+                converted = ImageCms.profileToProfile(
+                    src_img,
+                    src_profile,
+                    SRGB_PROFILE,
+                    renderingIntent=ImageCms.Intent.PERCEPTUAL,
+                    outputMode=target_mode,
+                )
+                metadata["icc_profile"] = SRGB_ICC_BYTES
+            except ImageCms.PyCMSError:
+                converted = original.convert(target_mode)
+                if original.mode != "CMYK":
+                    metadata["icc_profile"] = icc_bytes
+        else:
+            converted = original.convert(target_mode)
 
         if original.info.get("exif"):
             metadata["exif"] = original.info["exif"]
 
-        if is_png:
+        if is_lossless:
             # Lossless WebP: preserve decoded RGB/RGBA pixels,
             # including transparent pixels.
             buffer = BytesIO()
@@ -197,8 +200,8 @@ def optimize_image(path, destination):
             and check.tobytes() == converted.tobytes()
         )
 
-    # PNG outputs must pass exact pixel verification.
-    if not decoded_ok or (is_png and not pixel_exact):
+    # Lossless outputs (PNG/TIFF) must pass exact pixel verification.
+    if not decoded_ok or (is_lossless and not pixel_exact):
         destination.unlink(missing_ok=True)
         raise ValueError("Image verification failed")
 
@@ -243,19 +246,12 @@ def main():
 
     if not files:
         raise SystemExit(
-            "No JPG, JPEG, or PNG images found directly in:\n"
+            "No JPG, JPEG, PNG, TIF, or TIFF images found directly in:\n"
             f"{source}"
         )
 
     output = create_output_folder(source)
     report_path = output / "webp_optimization_report.csv"
-
-    # Handle same-name files with different extensions.
-    stem_counts = {}
-
-    for path in files:
-        key = path.stem.casefold()
-        stem_counts[key] = stem_counts.get(key, 0) + 1
 
     results = []
     total_input_bytes = 0
@@ -274,13 +270,7 @@ def main():
         before = None
         destination = None
 
-        if stem_counts[path.stem.casefold()] > 1:
-            output_name = (
-                f"{path.stem}__{path.suffix[1:].lower()}.webp"
-            )
-        else:
-            output_name = f"{path.stem}.webp"
-
+        output_name = f"{path.stem}.webp"
         destination = output / output_name
 
         try:
